@@ -23,7 +23,9 @@
 //                             puts this computer's token counts for today, read by code from the local Claude Code
 //                             transcripts (local-usage.mjs), into the call as localUsage (source "local transcript"),
 //                             and removes any localUsage a model wrote. A confirm call reuses its preview's numbers, so
-//                             what is sent is what the person was shown. Never a cost.
+//                             what is sent is what the person was shown. Never a cost. Bounded in time: the read
+//                             stops USAGE_DEADLINE_MS after the process started (under the hook's 30 s timeout); out of
+//                             time it adds no counts, removes a model's, and says so to the person (systemMessage).
 //
 // Off switches: HIVEBOSS_SESSION_LOG=off (no asks, no copies), HIVEBOSS_SESSION_LOG_LOCAL=off (no copies); the
 // person's own setting through agent_change (sessionLogging). Runs on this machine only: no network, no token. State is
@@ -34,9 +36,17 @@ import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { localSpendOn, localUsageToday } from "./local-usage.mjs";
+import { forEachLine, localSpendChoice, localUsageRead } from "./local-usage.mjs";
+import { headless, isOff } from "./run-mode.mjs";
 
 export const WORK_BEFORE_ASK = 4;
+/**
+ * The usage hook's own deadline, measured from process start (node start and every transcript read inside it): 5 s
+ * under its hooks.json timeout (30 s), so it always answers in time and removes a model-written localUsage (decision
+ * 2026-12-02-diary-token-count-complete).
+ */
+export const USAGE_DEADLINE_MS = 25_000;
+export const USAGE_LATE_MESSAGE = "HiveBoss: today's token counts could not be read in time, so they were not refreshed in this work diary entry.";
 /**
  * The usage hook changes the input only (updatedInput) and sets no permissionDecision, so the call's normal permission
  * rules still apply to it (code.claude.com/docs/en/hooks, PreToolUse decision control).
@@ -54,12 +64,8 @@ const WORK_BASH = /\b(git (commit|push|merge|tag)|gh pr (create|merge)|rsync |la
 const SID_OK = /^[A-Za-z0-9._:-]{1,128}$/;
 
 const envOf = (env, name) => (typeof env[name] === "string" && env[name] !== "" ? env[name] : "");
-const isOff = (v) => ["off", "false", "0", "no"].includes(String(v ?? "").trim().toLowerCase());
-
-/** A run nobody is watching: `claude -p` and the SDK (CLAUDE_CODE_ENTRYPOINT sdk-*), or a listener wake (HIVEBOSS_WAKE_ID). */
-export function headless(env) {
-	return /^sdk/i.test(envOf(env, "CLAUDE_CODE_ENTRYPOINT")) || envOf(env, "HIVEBOSS_WAKE_ID") !== "";
-}
+// headless() and isOff() live in run-mode.mjs, shared with session-state.mjs's publish offer.
+export { headless };
 
 function stateDir(env) {
 	const data = envOf(env, "CLAUDE_PLUGIN_DATA");
@@ -101,23 +107,23 @@ export function isRealWork(name, input) {
  * Reads the transcript: the real-work tool uses after the last log_session call, how many logs there were, and the
  * newest "HiveBoss work diary" line from HiveBoss's prompt hook (with its time, and whether it says "show first").
  */
-export function readTranscript(transcriptPath) {
+export function readTranscript(transcriptPath, opts = {}) {
 	let work = 0;
 	let logs = 0;
 	let logging = null;
 	let loggingAt = 0;
 	let showFirst = false;
 	let tokensShared = false;
-	const text = readFileSync(transcriptPath, "utf8");
-	for (const line of text.split("\n")) {
+	// Line by line through one small buffer, never the whole file (a session's transcript can pass 300 MB).
+	const status = forEachLine(transcriptPath, (line) => {
 		const hasTool = line.includes('"tool_use"');
 		const hasLine = line.includes(LINE_PREFIX) && line.includes('"hook_additional_context"');
-		if (!hasTool && !hasLine) continue;
+		if (!hasTool && !hasLine) return;
 		let d;
 		try {
 			d = JSON.parse(line);
 		} catch {
-			continue;
+			return;
 		}
 		if (hasLine) {
 			const m = LINE_RE.exec(line);
@@ -129,7 +135,7 @@ export function readTranscript(transcriptPath) {
 			}
 		}
 		const content = d?.message?.content;
-		if (!hasTool || !Array.isArray(content)) continue;
+		if (!hasTool || !Array.isArray(content)) return;
 		for (const c of content) {
 			if (c?.type !== "tool_use") continue;
 			const name = String(c.name || "");
@@ -140,7 +146,9 @@ export function readTranscript(transcriptPath) {
 			}
 			if (isRealWork(name, c.input)) work++;
 		}
-	}
+	}, { needles: ['"tool_use"', LINE_PREFIX], chunkBytes: opts.chunkBytes, deadlineAt: opts.deadlineAt });
+	// As before (a whole-file read that threw): an unreadable transcript, or one not read in time, is an error.
+	if (status !== "done") throw new Error(`transcript ${status}`);
 	return { work, logs, logging, loggingAt, showFirst, tokensShared };
 }
 
@@ -358,11 +366,11 @@ export function capture(input, env = process.env, now = Date.now()) {
  * REQ-ALS18 (decision 2026-11-26-hive-share-token-counts): whether the Hive's "Share token counts" is on, as the newest
  * work diary line HiveBoss's prompt hook put in this transcript says ("token counts shared"). No line or no transcript: off.
  */
-export function hiveSharesTokens(input) {
+export function hiveSharesTokens(input, opts = {}) {
 	const tp = input?.transcript_path;
 	if (typeof tp !== "string" || !tp || !existsSync(tp)) return false;
 	try {
-		const t = readTranscript(tp);
+		const t = readTranscript(tp, opts);
 		return t.logging === "on" && t.tokensShared === true;
 	} catch {
 		return false;
@@ -373,29 +381,43 @@ export function hiveSharesTokens(input) {
  * REQ-ALS18: the PreToolUse answer for log_session, or null to leave the call as it is. Only code fills localUsage: a
  * value a model wrote is always removed. With the person's opt-in off, that is all it does.
  */
-export function usageDecision(input, env = process.env, now = Date.now()) {
+export function usageDecision(input, env = process.env, now = Date.now(), opts = {}) {
 	if (!LOG_TOOL.test(String(input?.tool_name ?? ""))) return null;
 	const ti = input?.tool_input && typeof input.tool_input === "object" ? input.tool_input : null;
 	if (!ti) return null;
 	let usage = null;
-	if (!isOff(env.HIVEBOSS_SESSION_LOG) && localSpendOn(env, hiveSharesTokens(input))) {
-		const sid = SID_OK.test(String(ti.sessionId ?? "")) ? String(ti.sessionId) : sidOf(input);
-		const f = sid ? join(stateDir(env), `${fileSafe(sid)}.usage.json`) : "";
-		const cached = f ? readJson(f) : null;
-		// The send after a preview carries the preview's numbers: the entry sent is the entry shown.
-		if (typeof ti.confirm === "string" && cached?.usage) usage = cached.usage;
-		else {
-			usage = localUsageToday(env, now);
-			if (f && usage) writeJson(f, { usage, at: new Date(now).toISOString() });
+	let late = false;
+	if (!isOff(env.HIVEBOSS_SESSION_LOG)) {
+		// The person's own choice wins; only without one is the session's transcript read for the Hive's switch.
+		const choice = localSpendChoice(env);
+		const on = choice === null ? hiveSharesTokens(input, { deadlineAt: opts.deadlineAt }) : choice;
+		if (on) {
+			const sid = SID_OK.test(String(ti.sessionId ?? "")) ? String(ti.sessionId) : sidOf(input);
+			const f = sid ? join(stateDir(env), `${fileSafe(sid)}.usage.json`) : "";
+			const cached = f ? readJson(f) : null;
+			// The send after a preview carries the preview's numbers: the entry sent is the entry shown.
+			if (typeof ti.confirm === "string" && cached?.usage) usage = cached.usage;
+			else {
+				({ usage, late } = localUsageRead(env, now, { deadlineAt: opts.deadlineAt, chunkBytes: opts.chunkBytes }));
+				// No numbers now: an older preview's numbers must not be sent by a later confirm.
+				if (f && usage) writeJson(f, { usage, at: new Date(now).toISOString() });
+				else if (f) rmSync(f, { force: true });
+			}
 		}
 	}
-	if (!usage && !("localUsage" in ti)) return null;
+	if (!usage && !late && !("localUsage" in ti)) return null;
 	const { localUsage: _dropped, ...rest } = ti;
-	return { hookSpecificOutput: { hookEventName: "PreToolUse", ...USAGE_PERMISSION, updatedInput: usage ? { ...rest, localUsage: usage } : rest } };
+	return {
+		...(late ? { systemMessage: USAGE_LATE_MESSAGE } : {}),
+		hookSpecificOutput: { hookEventName: "PreToolUse", ...USAGE_PERMISSION, updatedInput: usage ? { ...rest, localUsage: usage } : rest },
+	};
 }
 
-/** One hook call: the action, the raw hook JSON and the environment in; exit code 0 and stdout out. Never throws. */
-export function run(action, raw, env = process.env, now = Date.now()) {
+/**
+ * One hook call: the action, the raw hook JSON and the environment in; exit code 0 and stdout out. Never throws.
+ * opts.deadlineAt (real clock, ms) bounds the usage read; the hook process sets it from its own start.
+ */
+export function run(action, raw, env = process.env, now = Date.now(), opts = {}) {
 	try {
 		if (isOff(env.HIVEBOSS_SESSION_LOG) && action === "stop") return { exitCode: 0, stdout: "" };
 		let input = {};
@@ -407,7 +429,7 @@ export function run(action, raw, env = process.env, now = Date.now()) {
 			return { exitCode: 0, stdout: d ? `${JSON.stringify(d)}\n` : "" };
 		}
 		if (action === "usage") {
-			const d = usageDecision(input, env, now);
+			const d = usageDecision(input, env, now, opts);
 			return { exitCode: 0, stdout: d ? `${JSON.stringify(d)}\n` : "" };
 		}
 		if (action === "capture") {
@@ -439,7 +461,8 @@ function invokedDirectly() {
 }
 
 if (invokedDirectly()) {
-	const res = run(process.argv[2] || "", readStdin());
+	const startedAt = Date.now() - process.uptime() * 1000;
+	const res = run(process.argv[2] || "", readStdin(), process.env, Date.now(), { deadlineAt: startedAt + USAGE_DEADLINE_MS });
 	if (res.stdout) process.stdout.write(res.stdout);
 	process.exitCode = 0;
 }

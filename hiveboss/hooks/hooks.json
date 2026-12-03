@@ -1,5 +1,5 @@
 {
-  "description": "HiveBoss: the room brief on a session's first prompt (through the plugin's own MCP connection; the prompt itself is not sent), the repo name at session start, a once-per-session publish offer, the once-per-session \"Run /hiveboss\" nudge shown to the person when HiveBoss says the session is none of their agents, and (when HiveBoss has the diary on) a once-per-session offer to write a diary, which only offers and never sends. Prompt context is the separate hiveboss-context plugin. With canon parity on (HiveBoss Playbook), it also delivers the Hive Playbook floor at session start from a local pack cache, and applies the cached deny rules and path reminders before tool calls, locally, with no network call (Claude Code only: Codex has no plugin pre-tool hook here, a listed exception). In an agent's home it also reminds the agent to update STATE.md when the conversation is compacted (PreCompact marks it, SessionStart after the compaction says it). With HiveBoss's work diary on for the person (agents-log-work-sessions), the Stop hook asks the agent once per stretch of real work (4 or more edits, commits, deploys or HiveBoss posts since its last log_session) to add the session to today's work diary, showing a person their notes first, never in a headless run; after each send it keeps the day's entry as ~/diary/<date>-<name>.md (a Bee's in its home's diary/), capped at 64 KB a file and 20 MB a folder. With the person's opt-in (\"localSpend\": true in ~/.config/hiveboss/diary.json), a PreToolUse hook on log_session adds today's token counts read by code from this computer's Claude Code transcripts (never a cost). With HiveBoss's terminal sessions on for a Bee (bee-sessions-from-terminal, the Bee's owner turns it on), a session in that Bee's folder shows in HiveBoss as a Bee session: the prompt hook opens each turn (its prompt id, never the prompt), a PostToolBatch hook sends each batch's tool names and the path, command, pattern, address or query each was given (never a tool's output), and the Stop hook (session id, folder, prompt id; never the answer) receives, once, the messages people sent to the session from HiveBoss. Off, HiveBoss answers {} and keeps nothing. The Bee's answer of such a session shows there too (Hamza, 2026-11-17): a separate async Stop command hook hands the last answer to the HiveBoss CLI on this computer, which sends it only after HiveBoss says the session is an active terminal Bee session (switch on, toggle on, a session row), cut to HiveBoss's message limit; in any other session nothing is sent, and no mcp_tool hook ever carries the answer.",
+  "description": "HiveBoss: the room brief on a session's first prompt (through the plugin's own MCP connection; the prompt itself is not sent), the repo name at session start, a once-per-session publish offer, the once-per-session \"Run /hiveboss\" nudge shown to the person when HiveBoss says the session is none of their agents, and (when HiveBoss has the diary on) a once-per-session offer to write a diary, which only offers and never sends. Prompt context is the separate hiveboss-context plugin. With canon parity on (HiveBoss Playbook), it also delivers the Hive Playbook floor at session start from a local pack cache, and applies the cached deny rules and path reminders before tool calls, locally, with no network call (Claude Code only: Codex has no plugin pre-tool hook here, a listed exception). In an agent's home it also reminds the agent to update STATE.md when the conversation is compacted (PreCompact marks it, SessionStart after the compaction says it). A session working in a HiveBoss room through HiveBoss Connect (door_open) leaves its handoff there instead: when it stops, before its context is compacted and when it closes, the server writes its run's handoff note (only if the session changed something; only the session id and the event are sent, never the transcript), and after a compaction HiveBoss answers instead of the STATE.md reminder: that note's next step while the room session is live, or the STATE.md reminder once it has ended. With HiveBoss's work diary on for the person (agents-log-work-sessions), the Stop hook asks the agent once per stretch of real work (4 or more edits, commits, deploys or HiveBoss posts since its last log_session) to add the session to today's work diary, showing a person their notes first, never in a headless run; after each send it keeps the day's entry as ~/diary/<date>-<name>.md (a Bee's in its home's diary/), capped at 64 KB a file and 20 MB a folder. With the person's opt-in (\"localSpend\": true in ~/.config/hiveboss/diary.json), a PreToolUse hook on log_session adds today's token counts read by code from this computer's Claude Code transcripts (never a cost). With HiveBoss's terminal sessions on for a Bee (bee-sessions-from-terminal, the Bee's owner turns it on), a session in that Bee's folder shows in HiveBoss as a Bee session: the prompt hook opens each turn (its prompt id, never the prompt), a PostToolBatch hook sends each batch's tool names and the path, command, pattern, address or query each was given (never a tool's output), and the Stop hook (session id, folder, prompt id; never the answer) receives, once, the messages people sent to the session from HiveBoss. Off, HiveBoss answers {} and keeps nothing. The Bee's answer of such a session shows there too (Hamza, 2026-11-17): a separate async Stop command hook hands the last answer to the HiveBoss CLI on this computer, which sends it only after HiveBoss says the session is an active terminal Bee session (switch on, toggle on, a session row), cut to HiveBoss's message limit; in any other session nothing is sent, and no mcp_tool hook ever carries the answer.",
   "hooks": {
     "SessionStart": [
       {
@@ -34,6 +34,21 @@
               "${CLAUDE_PLUGIN_ROOT}/hooks/session-state.mjs",
               "after-compact"
             ],
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "matcher": "compact",
+        "hooks": [
+          {
+            "type": "mcp_tool",
+            "server": "plugin:hiveboss:hiveboss",
+            "tool": "hook_handoff",
+            "input": {
+              "session_id": "${session_id}",
+              "event": "compact"
+            },
             "timeout": 5
           }
         ]
@@ -117,7 +132,7 @@
               "${CLAUDE_PLUGIN_ROOT}/hooks/session-log.mjs",
               "usage"
             ],
-            "timeout": 5
+            "timeout": 30
           }
         ]
       }
@@ -161,6 +176,31 @@
               "${CLAUDE_PLUGIN_ROOT}/hooks/playbook-hook.mjs",
               "capture"
             ],
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "matcher": "mcp__plugin_hiveboss_hiveboss__door_open",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/hooks/door-state.mjs",
+              "mark-door"
+            ],
+            "timeout": 5
+          },
+          {
+            "type": "mcp_tool",
+            "server": "plugin:hiveboss:hiveboss",
+            "tool": "hook_door_bind",
+            "input": {
+              "session_id": "${session_id}",
+              "tool_use_id": "${tool_use_id}",
+              "room": "${tool_input.room}"
+            },
             "timeout": 5
           }
         ]
@@ -346,6 +386,20 @@
       {
         "hooks": [
           {
+            "type": "mcp_tool",
+            "server": "plugin:hiveboss:hiveboss",
+            "tool": "hook_handoff",
+            "input": {
+              "session_id": "${session_id}",
+              "event": "stop"
+            },
+            "timeout": 10
+          }
+        ]
+      },
+      {
+        "hooks": [
+          {
             "type": "command",
             "command": "node",
             "args": [
@@ -381,6 +435,36 @@
               "pre-compact"
             ],
             "timeout": 5
+          }
+        ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "mcp_tool",
+            "server": "plugin:hiveboss:hiveboss",
+            "tool": "hook_handoff",
+            "input": {
+              "session_id": "${session_id}",
+              "event": "pre_compact"
+            },
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "SessionEnd": [
+      {
+        "hooks": [
+          {
+            "type": "mcp_tool",
+            "server": "plugin:hiveboss:hiveboss",
+            "tool": "hook_handoff",
+            "input": {
+              "session_id": "${session_id}",
+              "event": "session_end"
+            },
+            "timeout": 10
           }
         ]
       }

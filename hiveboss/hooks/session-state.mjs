@@ -10,9 +10,18 @@
 //   session-state.mjs mark-published   PostToolUse on publish_page
 //   session-state.mjs busy             UserPromptSubmit: marks the session busy (the listener never wakes it then)
 //   session-state.mjs stop             Stop: clears the busy mark; offers a publish at most once per session
-//                                      and shows HiveBoss's "/hiveboss" nudge to the person once
+//                                      and shows HiveBoss's "/hiveboss" nudge to the person once. No offer in a
+//                                      headless run (claude -p, the SDK, a listener wake): nobody is there to say
+//                                      yes, and the offer would replace the run's answer as its final message.
+//                                      HIVEBOSS_HEADLESS_OFFER_GUARD=off offers there too.
 //   session-state.mjs pre-compact      PreCompact: in an agent's home, marks that STATE.md needs updating
 //   session-state.mjs after-compact    SessionStart (compact): then reminds the agent to update STATE.md
+//
+// F55: a session that opened a room through HiveBoss Connect leaves its handoff in the room (the server's
+// hook_handoff writes its run's note at PreCompact), so once door-state.mjs has marked it (<session>.door, PostToolUse
+// on door_open, in the same sessions folder) pre-compact marks nothing for it and after-compact stays quiet. From then on HiveBoss answers its compactions (hook_handoff, event compact): the note's next step while
+// its door run is live, and the STATE.md reminder once that run has ended (closed, expired, out of reach), since
+// only the server knows.
 //
 // Runs on this machine only: no network, no token, no prompt text sent anywhere (session-start only looks at
 // which sign-in fields are present in the CLI's and Claude Code's credential files; no value is read out or kept)
@@ -26,7 +35,9 @@ import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSy
 import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-const SID_OK = /^[A-Za-z0-9._-]+$/;
+import { headless, isOff } from "./run-mode.mjs";
+
+export const SID_OK = /^[A-Za-z0-9._-]+$/;
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 export const NUDGE_SEEN = "This session isn't one of your agents yet.";
@@ -45,7 +56,7 @@ export const REMOTE_SIGN_IN_CONTEXT =
 const envOf = (env, name) => (typeof env[name] === "string" && env[name] !== "" ? env[name] : "");
 
 /** The hook input (Claude Code sends a JSON object): one top-level string field, or "" when absent. */
-function inputOf(raw) {
+export function inputOf(raw) {
 	try {
 		const v = JSON.parse(raw);
 		if (v && typeof v === "object" && !Array.isArray(v)) return v;
@@ -53,7 +64,7 @@ function inputOf(raw) {
 	return null;
 }
 
-function stringField(input, raw, name) {
+export function stringField(input, raw, name) {
 	if (input) return typeof input[name] === "string" ? input[name] : "";
 	// Not JSON: the same loose match the shell version used.
 	const m = raw.replace(/\n/g, "").match(new RegExp(`.*"${name}"\\s*:\\s*"([^"]*)"`));
@@ -65,11 +76,11 @@ function stopHookActive(input, raw) {
 	return /"stop_hook_active"\s*:\s*true/.test(raw.replace(/\n/g, ""));
 }
 
-function touch(path) {
+export function touch(path) {
 	writeFileSync(path, "", { mode: 0o600 });
 }
 
-function sessionsDir(env, sid) {
+export function sessionsDir(env, sid) {
 	const data = envOf(env, "CLAUDE_PLUGIN_DATA");
 	if (!data || !sid) return "";
 	const dir = join(data, "sessions");
@@ -272,7 +283,11 @@ export function run(action, raw, env = process.env) {
 					nudge = transcriptNudge(stringField(input, raw, "transcript_path"));
 				}
 				let offer = false;
-				if (existsSync(mark("changed")) && !existsSync(mark("published")) && !existsSync(mark("offered"))) {
+				// A headless run gets no offer and no offered mark: a Stop hook's additionalContext makes the model
+				// write one more message, and `claude -p` returns only the last one, so the offer would replace the
+				// run's own answer (FIX-seat-run-publish-offer-verdict-loss-1127).
+				const offerAllowed = isOff(env.HIVEBOSS_HEADLESS_OFFER_GUARD) || !headless(env);
+				if (offerAllowed && existsSync(mark("changed")) && !existsSync(mark("published")) && !existsSync(mark("offered"))) {
 					touch(mark("offered"));
 					offer = true;
 				}
@@ -286,10 +301,13 @@ export function run(action, raw, env = process.env) {
 				// agent-homes REQ-AGH31: Claude Code gives a PreCompact hook no way to speak to the model, so the
 				// reminder is marked here and said by the SessionStart hook that runs right after the compaction.
 				if (!inAgentHome(env)) return out;
+				// F55: a session in a room leaves the room's handoff, not STATE.md.
+				if (dir && existsSync(mark("door"))) return out;
 				if (dir) touch(mark("compacted"));
 				return out;
 			case "after-compact":
 				if (!inAgentHome(env)) return out;
+				if (dir && existsSync(mark("door"))) return out;
 				// Without the plugin's data folder there is no mark to read: remind anyway.
 				if (dir) {
 					if (!existsSync(mark("compacted"))) return out;

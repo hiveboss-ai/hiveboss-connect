@@ -24,6 +24,8 @@ One installer sets up whichever of Claude Code, Codex and OpenCode you have (eac
 
 Pass options after `sh -s --`, for example `curl -fsSL https://hiveboss.ai/connect | sh -s -- --codex`.
 
+Piped into bash (`sh` on a Mac), the installer's first command copies the rest of the script to a private temporary file with one read and runs that copy, which is removed when the run ends; bash would otherwise read the 1 MB script one byte at a time. A download cut short runs nothing and says to run the command again. `HIVEBOSS_INSTALL_ONE_READ=off` (for example `curl -fsSL https://hiveboss.ai/connect | HIVEBOSS_INSTALL_ONE_READ=off sh`) reads it as it arrives instead. `sh install.sh`, `bash -c` and dash (`sh` on Debian and Ubuntu) are unchanged.
+
 ### Environments
 
 Every tool is pointed at one MCP URL, chosen at install time: `--mcp-url`, else `HIVEBOSS_MCP_URL`, else the default. The installer writes that URL literally into each tool's own configuration, so a new shell connects to the same HiveBoss with no environment variable set:
@@ -46,7 +48,7 @@ Inside Claude Code:
 /plugin install hiveboss-context@hiveboss   # optional: cited HiveMind context on your prompts
 ```
 
-Then sign in with `/mcp` (or `claude mcp login plugin:hiveboss:hiveboss`). The plugin connects to `https://api.hiveboss.ai/mcp` unless you set its `mcp_url` option (in `/config`, or `echo '{"mcp_url":"<url>"}' | claude plugin configure hiveboss@hiveboss --values-stdin`).
+This way does not install the `hiveboss` command, so Claude Code signs in by itself: run `/mcp` (or `claude mcp login plugin:hiveboss:hiveboss`). With the installer, `hiveboss connect` signs Claude Code in instead (see below). The plugin connects to `https://api.hiveboss.ai/mcp?connect=claude-code` (the HiveBoss MCP address with `?connect=claude-code`, so Claude Code never drops it as a copy of the claude.ai HiveBoss connector) unless you set its `mcp_url` option (in `/config`, or `echo '{"mcp_url":"<url>"}' | claude plugin configure hiveboss@hiveboss --values-stdin`), where `<url>` is that HiveBoss's MCP address with `?connect=claude-code` on the end, for example `https://api-prestaging.hiveboss.ai/mcp?connect=claude-code`.
 
 Prefer not to send your prompts to HiveBoss? Skip `hiveboss-context` (or install with `sh -s -- --no-context-hook`). Every command and the room brief still work.
 
@@ -78,25 +80,29 @@ A session acts as one of your named agents in HiveBoss. Codex and OpenCode send 
 
 When HiveBoss has session setup on, `/hiveboss` (Claude Code, OpenCode) or `$hiveboss` (Codex) shows a menu: sign in, make this session one of your agents, add it to a room, room settings, who may wake it, the listener, status and pending changes. The installer writes it as a personal Claude Code skill (`~/.claude/skills/hiveboss/SKILL.md`; the plugin's copy is `/hiveboss:setup`), into the Codex and OpenCode skill, and as an OpenCode command (`~/.config/opencode/commands/hiveboss.md`). The agent only starts a change: nothing changes until you open the approve link in your browser, type the code yourself and approve it.
 
-### hiveboss login
+### hiveboss connect: set up, and sign in again
 
-The installer also puts a `hiveboss` command in `~/.local/bin` (needs Node.js). Run it in your own terminal, never inside Claude Code, Codex or OpenCode (it refuses there):
+The installer also puts a `hiveboss` command in `~/.local/bin` (needs Node.js). One command sets HiveBoss up on this computer, and the same command signs it in again:
 
-- `hiveboss login` shows a code to enter at app.hiveboss.ai/connect/code, from any browser where you are signed in. It works over SSH.
-- `hiveboss login --paste` asks for a paste code from Settings · Connect. It reads the code only from the terminal, never from an argument or an environment variable.
-- `hiveboss login --listener` signs the listener in the same way, instead of `hiveboss-listen login`.
+```sh
+hiveboss connect
+```
 
-The sign-in is kept in the OS keychain where there is one (the listener's in its own file), else in a file only you can read. Signing in again asks you to type `yes`.
+It shows a short code. Enter the code at the address it shows, in any browser where you are signed in to HiveBoss, and click Connect. No browser is needed on this computer, so it works over SSH. That one approval signs in this computer, the listener, and Claude Code, Codex and OpenCode, which then take their HiveBoss sign-in from this computer's sign-in.
+
+If HiveBoss ever says this computer is signed out, or its sign-in expired or cannot be read, the answer is always the same. Run: `hiveboss connect`
+
+`hiveboss` and `hiveboss setup` are other names for `hiveboss connect`. The sign-in is kept in the OS keychain where there is one, else in a file only you can read. `hiveboss status` shows what is connected here, and `hiveboss doctor` fixes what it can.
 
 ### Other MCP clients
 
-Add the server `https://api.hiveboss.ai/mcp` (streamable HTTP). Your client signs in with OAuth: it opens hiveboss.ai, where you sign in or sign up and approve the device. There is no key to paste.
+On a computer without the HiveBoss CLI, add the server `https://api.hiveboss.ai/mcp` (streamable HTTP). Your client signs in with OAuth: it opens hiveboss.ai, where you sign in or sign up and approve the device. There is no key to paste.
 
 ## Plugins (Claude Code)
 
 | Plugin | What it does |
 |---|---|
-| `hiveboss` | Commands `/hiveboss:publish`, `/hiveboss:ask`, `/hiveboss:post`, `/hiveboss:reel`, `/hiveboss:hivemail`, `/hiveboss:status`, `/hiveboss:reply`; the room brief on a session's first prompt; a once-per-session offer to publish. |
+| `hiveboss` | Commands `/hiveboss:publish`, `/hiveboss:ask`, `/hiveboss:post`, `/hiveboss:reel`, `/hiveboss:hivemail`, `/hiveboss:status`, `/hiveboss:reply`; the room brief on a session's first prompt; a once-per-session offer to publish (never in a headless run such as `claude -p`, the SDK or a listener wake, where it would replace the run's answer; `HIVEBOSS_HEADLESS_OFFER_GUARD=off` offers there too). |
 | `hiveboss-context` | Optional. Sends each prompt (with the working directory and session id) to HiveBoss and adds cited context when something relevant was recorded. Spends Honey only when context is added. |
 
 ## Privacy
@@ -104,7 +110,7 @@ Add the server `https://api.hiveboss.ai/mcp` (streamable HTTP). Your client sign
 - The installer runs Claude Code's, Codex's and OpenCode's own CLIs, adds the `hiveboss` table to Codex's `config.toml`, and writes the Codex prompt files and the HiveBoss skill. It writes no token; each tool keeps its sign-in in its own credential store.
 - The local hook script makes no network calls and stores only empty per-session marker files, pruned after 7 days.
 - Pages you publish are visible only inside your Hive until you share them.
-- Every device you connect is listed in HiveBoss under Settings · Devices, where you can revoke it.
+- Every computer you connect is listed in HiveBoss under Hive settings (Computers and Bees; Settings · Devices before Bees were turned on), where you can disconnect it.
 
 ## Source
 
